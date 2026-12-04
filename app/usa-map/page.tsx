@@ -190,14 +190,12 @@ function shiftPolyline(
 }
 
 // Global kø: Directions-kall kjøres ett om gangen, med retry ved OVER_QUERY_LIMIT.
-// Feilede chunks faller tilbake til rette linjer slik at ruten aldri forsvinner helt.
 let directionsQueue: Promise<unknown> = Promise.resolve()
 
 function routeWithRetry(
   service: google.maps.DirectionsService,
   request: google.maps.DirectionsRequest,
-  chunkStops: StopData[],
-): Promise<{ pts: google.maps.LatLng[]; meters: number }> {
+): Promise<{ pts: google.maps.LatLng[]; meters: number } | null> {
   const run = async () => {
     for (let attempt = 0; attempt < 4; attempt++) {
       const res = await new Promise<{ status: string; result: google.maps.DirectionsResult | null }>((resolve) => {
@@ -212,13 +210,13 @@ function routeWithRetry(
         }
         return { pts, meters }
       }
-      if (res.status !== 'OVER_QUERY_LIMIT') break
+      if (res.status !== 'OVER_QUERY_LIMIT') {
+        console.warn('[usa-map] Directions feilet:', res.status)
+        break
+      }
       await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)))
     }
-    return {
-      pts: chunkStops.map((s) => new google.maps.LatLng(s.lat, s.lng)),
-      meters: 0,
-    }
+    return null
   }
   const next = directionsQueue.then(run, run)
   directionsQueue = next.then(() => new Promise((r) => setTimeout(r, 150)))
@@ -335,19 +333,38 @@ function TripRoute({
     const service = new routesLib.DirectionsService()
     let cancelled = false
 
+    // Prøver hele chunken; feiler den, deles den i to. To stopp uten treff prøves uten via-punkter, deretter rett linje.
+    async function fetchChunk(
+      chunkStops: StopData[],
+      withVia: boolean,
+    ): Promise<{ pts: google.maps.LatLng[]; meters: number }> {
+      const wps = buildWaypoints(chunkStops)
+      const res = await routeWithRetry(service, {
+        origin:            { lat: chunkStops[0].lat, lng: chunkStops[0].lng },
+        destination:       { lat: chunkStops[chunkStops.length - 1].lat, lng: chunkStops[chunkStops.length - 1].lng },
+        waypoints:         withVia ? wps : wps.filter((w) => w.stopover),
+        travelMode:        google.maps.TravelMode.DRIVING,
+        optimizeWaypoints: false,
+      })
+      if (res) return res
+      if (cancelled) return { pts: [], meters: 0 }
+      if (chunkStops.length > 2) {
+        const mid = Math.floor((chunkStops.length - 1) / 2)
+        const left  = await fetchChunk(chunkStops.slice(0, mid + 1), true)
+        const right = await fetchChunk(chunkStops.slice(mid), true)
+        return { pts: [...left.pts, ...right.pts], meters: left.meters + right.meters }
+      }
+      if (withVia) return fetchChunk(chunkStops, false)
+      return { pts: chunkStops.map((s) => new google.maps.LatLng(s.lat, s.lng)), meters: 0 }
+    }
+
     async function fetchAllChunks() {
       const fullPath: google.maps.LatLng[] = []
       let totalMeters = 0
 
       for (const chunkStops of chunks) {
         if (cancelled) return
-        const path = await routeWithRetry(service, {
-          origin:            { lat: chunkStops[0].lat, lng: chunkStops[0].lng },
-          destination:       { lat: chunkStops[chunkStops.length - 1].lat, lng: chunkStops[chunkStops.length - 1].lng },
-          waypoints:         buildWaypoints(chunkStops),
-          travelMode:        google.maps.TravelMode.DRIVING,
-          optimizeWaypoints: false,
-        }, chunkStops)
+        const path = await fetchChunk(chunkStops, true)
         fullPath.push(...path.pts)
         totalMeters += path.meters
       }
