@@ -189,6 +189,42 @@ function shiftPolyline(
   })
 }
 
+// Global kø: Directions-kall kjøres ett om gangen, med retry ved OVER_QUERY_LIMIT.
+// Feilede chunks faller tilbake til rette linjer slik at ruten aldri forsvinner helt.
+let directionsQueue: Promise<unknown> = Promise.resolve()
+
+function routeWithRetry(
+  service: google.maps.DirectionsService,
+  request: google.maps.DirectionsRequest,
+  chunkStops: StopData[],
+): Promise<{ pts: google.maps.LatLng[]; meters: number }> {
+  const run = async () => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const res = await new Promise<{ status: string; result: google.maps.DirectionsResult | null }>((resolve) => {
+        service.route(request, (result, status) => resolve({ status: String(status), result }))
+      })
+      if (res.status === 'OK' && res.result) {
+        const pts: google.maps.LatLng[] = []
+        let meters = 0
+        for (const leg of res.result.routes[0].legs) {
+          for (const step of leg.steps) pts.push(...step.path)
+          meters += leg.distance?.value ?? 0
+        }
+        return { pts, meters }
+      }
+      if (res.status !== 'OVER_QUERY_LIMIT') break
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)))
+    }
+    return {
+      pts: chunkStops.map((s) => new google.maps.LatLng(s.lat, s.lng)),
+      meters: 0,
+    }
+  }
+  const next = directionsQueue.then(run, run)
+  directionsQueue = next.then(() => new Promise((r) => setTimeout(r, 150)))
+  return next
+}
+
 // ── TripRoute: draws directions + markers for one trip ────────────────────────
 
 // Avstand mellom parallelle ruter i meter (synlig på delstatsnivå, knapt merkbar på USA-nivå)
@@ -305,30 +341,13 @@ function TripRoute({
 
       for (const chunkStops of chunks) {
         if (cancelled) return
-        const path = await new Promise<{ pts: google.maps.LatLng[]; meters: number }>((resolve) => {
-          service.route(
-            {
-              origin:            { lat: chunkStops[0].lat, lng: chunkStops[0].lng },
-              destination:       { lat: chunkStops[chunkStops.length - 1].lat, lng: chunkStops[chunkStops.length - 1].lng },
-              waypoints:         buildWaypoints(chunkStops),
-              travelMode:        google.maps.TravelMode.DRIVING,
-              optimizeWaypoints: false,
-            },
-            (result, status) => {
-              if (status === 'OK' && result) {
-                const pts: google.maps.LatLng[] = []
-                let m = 0
-                for (const leg of result.routes[0].legs) {
-                  for (const step of leg.steps) pts.push(...step.path)
-                  m += leg.distance?.value ?? 0
-                }
-                resolve({ pts, meters: m })
-              } else {
-                resolve({ pts: [], meters: 0 })
-              }
-            }
-          )
-        })
+        const path = await routeWithRetry(service, {
+          origin:            { lat: chunkStops[0].lat, lng: chunkStops[0].lng },
+          destination:       { lat: chunkStops[chunkStops.length - 1].lat, lng: chunkStops[chunkStops.length - 1].lng },
+          waypoints:         buildWaypoints(chunkStops),
+          travelMode:        google.maps.TravelMode.DRIVING,
+          optimizeWaypoints: false,
+        }, chunkStops)
         fullPath.push(...path.pts)
         totalMeters += path.meters
       }
