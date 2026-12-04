@@ -385,7 +385,42 @@ function TripRoute({
       onDistanceReady(trip.id, Math.round(totalMeters / 1000))
     }
 
-    fetchAllChunks()
+    // Turer som passer i ett kall bruker samme direkte kall som før (uten kø/avbrudd)
+    if (buildWaypoints(stops).length <= 23) {
+      service.route(
+        {
+          origin:            { lat: stops[0].lat, lng: stops[0].lng },
+          destination:       { lat: stops[stops.length - 1].lat, lng: stops[stops.length - 1].lng },
+          waypoints:         buildWaypoints(stops),
+          travelMode:        google.maps.TravelMode.DRIVING,
+          optimizeWaypoints: false,
+        },
+        (result, status) => {
+          if (status !== 'OK' || !result) {
+            console.warn('[usa-map] Directions feilet:', status, trip.name)
+            return
+          }
+          const rawPath: google.maps.LatLng[] = []
+          for (const leg of result.routes[0].legs) {
+            for (const step of leg.steps) rawPath.push(...step.path)
+          }
+          roadPolylineRef.current?.setMap(null)
+          roadPolylineRef.current = new google.maps.Polyline({
+            path:          shiftPolyline(rawPath, offsetM),
+            strokeColor:   trip.color,
+            strokeWeight:  5,
+            strokeOpacity: 0.88,
+            map,
+          })
+          directionsLoadedRef.current = true
+          polylineRef.current?.setMap(null)
+          const totalMeters = result.routes[0].legs.reduce((sum, leg) => sum + (leg.distance?.value ?? 0), 0)
+          onDistanceReady(trip.id, Math.round(totalMeters / 1000))
+        }
+      )
+    } else {
+      fetchAllChunks()
+    }
 
     return () => {
       cancelled = true
