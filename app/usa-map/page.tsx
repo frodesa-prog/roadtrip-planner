@@ -355,6 +355,7 @@ function TripRoute({
         return { pts: [...left.pts, ...right.pts], meters: left.meters + right.meters }
       }
       if (withVia) return fetchChunk(chunkStops, false)
+      console.warn('[usa-map] Ingen kjørerute mellom', chunkStops.map((s) => `${s.city} (${s.lat},${s.lng})`).join(' → '))
       return { pts: chunkStops.map((s) => new google.maps.LatLng(s.lat, s.lng)), meters: 0 }
     }
 
