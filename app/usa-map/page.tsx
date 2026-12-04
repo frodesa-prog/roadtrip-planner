@@ -397,7 +397,8 @@ function TripRoute({
         },
         (result, status) => {
           if (status !== 'OK' || !result) {
-            console.warn('[usa-map] Directions feilet:', status, trip.name)
+            console.warn('[usa-map] Directions feilet:', status, trip.name, '– prøver etappevis')
+            if (!cancelled) fetchAllChunks()
             return
           }
           const rawPath: google.maps.LatLng[] = []
