@@ -205,7 +205,7 @@ function routeWithRetry(
         const pts: google.maps.LatLng[] = []
         let meters = 0
         for (const leg of res.result.routes[0].legs) {
-          for (const step of leg.steps) pts.push(...step.path)
+          for (const step of leg.steps) for (const pt of step.path) pts.push(pt)
           meters += leg.distance?.value ?? 0
         }
         return { pts, meters }
@@ -352,7 +352,7 @@ function TripRoute({
         const mid = Math.floor((chunkStops.length - 1) / 2)
         const left  = await fetchChunk(chunkStops.slice(0, mid + 1), true)
         const right = await fetchChunk(chunkStops.slice(mid), true)
-        return { pts: [...left.pts, ...right.pts], meters: left.meters + right.meters }
+        return { pts: left.pts.concat(right.pts), meters: left.meters + right.meters }
       }
       if (withVia) return fetchChunk(chunkStops, false)
       console.warn('[usa-map] Ingen kjørerute mellom', chunkStops.map((s) => `${s.city} (${s.lat},${s.lng})`).join(' → '))
@@ -366,7 +366,7 @@ function TripRoute({
       for (const chunkStops of chunks) {
         if (cancelled) return
         const path = await fetchChunk(chunkStops, true)
-        fullPath.push(...path.pts)
+        for (const pt of path.pts) fullPath.push(pt)
         totalMeters += path.meters
       }
 
@@ -399,12 +399,12 @@ function TripRoute({
         (result, status) => {
           if (status !== 'OK' || !result) {
             console.warn('[usa-map] Directions feilet:', status, trip.name, '– prøver etappevis')
-            if (!cancelled) fetchAllChunks()
+            if (!cancelled) fetchAllChunks().catch((e) => console.error('[usa-map] Rutefeil', e))
             return
           }
           const rawPath: google.maps.LatLng[] = []
           for (const leg of result.routes[0].legs) {
-            for (const step of leg.steps) rawPath.push(...step.path)
+            for (const step of leg.steps) for (const pt of step.path) rawPath.push(pt)
           }
           roadPolylineRef.current?.setMap(null)
           roadPolylineRef.current = new google.maps.Polyline({
@@ -421,7 +421,7 @@ function TripRoute({
         }
       )
     } else {
-      fetchAllChunks()
+      fetchAllChunks().catch((e) => console.error('[usa-map] Rutefeil', e))
     }
 
     return () => {
