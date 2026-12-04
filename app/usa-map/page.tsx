@@ -27,6 +27,7 @@ interface RouteLegData {
 interface TripData {
   id: string
   name: string
+  date_from?: string | null
 }
 
 interface TripWithStops extends TripData {
@@ -286,96 +287,61 @@ function TripRoute({
     return () => { polylineRef.current?.setMap(null) }
   }, [map, trip.stops, trip.color])
 
-  // 2. Road-based route via Directions API – tegnes som offset Polyline
+  // 2. Road-based route via Directions API – én forespørsel per etappe (som planleggeren)
   useEffect(() => {
     if (!map || !routesLib || trip.stops.length < 2) return
 
     const offsetM = (offsetIndex - (totalTrips - 1) / 2) * LANE_SPACING
-
-    // Split stops into chunks of max 10 to stay within the 25-waypoint API limit
-    const MAX_STOPS_PER_CHUNK = 10
     const stops = trip.stops
-    const chunks: StopData[][] = []
-    let i = 0
-    while (i < stops.length - 1) {
-      const end = Math.min(i + MAX_STOPS_PER_CHUNK - 1, stops.length - 1)
-      chunks.push(stops.slice(i, end + 1))
-      i = end // next chunk starts where this one ended (shared boundary stop)
-    }
-
-    function buildWaypoints(chunkStops: StopData[]): google.maps.DirectionsWaypoint[] {
-      const wps: google.maps.DirectionsWaypoint[] = []
-      for (let j = 1; j < chunkStops.length - 1; j++) {
-        const saved = trip.routeLegs.find(
-          (l) => l.from_stop_id === chunkStops[j - 1].id && l.to_stop_id === chunkStops[j].id
-        )
-        if (saved?.waypoints?.length) {
-          for (const wp of saved.waypoints) {
-            wps.push({ location: new google.maps.LatLng(wp.lat, wp.lng), stopover: false })
-          }
-        }
-        wps.push({ location: new google.maps.LatLng(chunkStops[j].lat, chunkStops[j].lng), stopover: true })
-      }
-      // Via-points for last leg in chunk
-      if (chunkStops.length >= 2) {
-        const saved = trip.routeLegs.find(
-          (l) => l.from_stop_id === chunkStops[chunkStops.length - 2].id && l.to_stop_id === chunkStops[chunkStops.length - 1].id
-        )
-        if (saved?.waypoints?.length) {
-          for (const wp of saved.waypoints) {
-            wps.push({ location: new google.maps.LatLng(wp.lat, wp.lng), stopover: false })
-          }
-        }
-      }
-      return wps
-    }
-
     const service = new routesLib.DirectionsService()
     let cancelled = false
 
-    // Prøver hele chunken; feiler den, deles den i to. To stopp uten treff prøves uten via-punkter, deretter rett linje.
-    async function fetchChunk(
-      chunkStops: StopData[],
-      withVia: boolean,
-    ): Promise<{ pts: google.maps.LatLng[]; meters: number }> {
-      const wps = buildWaypoints(chunkStops)
-      const res = await routeWithRetry(service, {
-        origin:            { lat: chunkStops[0].lat, lng: chunkStops[0].lng },
-        destination:       { lat: chunkStops[chunkStops.length - 1].lat, lng: chunkStops[chunkStops.length - 1].lng },
-        waypoints:         withVia ? wps : wps.filter((w) => w.stopover),
-        travelMode:        google.maps.TravelMode.DRIVING,
-        optimizeWaypoints: false,
-      })
-      if (res) return res
-      if (cancelled) return { pts: [], meters: 0 }
-      if (chunkStops.length > 2) {
-        const mid = Math.floor((chunkStops.length - 1) / 2)
-        const left  = await fetchChunk(chunkStops.slice(0, mid + 1), true)
-        const right = await fetchChunk(chunkStops.slice(mid), true)
-        return { pts: left.pts.concat(right.pts), meters: left.meters + right.meters }
-      }
-      if (withVia) return fetchChunk(chunkStops, false)
-      console.warn('[usa-map] Ingen kjørerute mellom', chunkStops.map((s) => `${s.city} (${s.lat},${s.lng})`).join(' → '))
-      return { pts: chunkStops.map((s) => new google.maps.LatLng(s.lat, s.lng)), meters: 0 }
+    // Samme avreisetid som planleggeren, slik at stengte vinterveier (f.eks. Yellowstone) ignoreres
+    let departureTime: Date | null = null
+    if (trip.date_from) {
+      const src = new Date(trip.date_from + 'T12:00:00')
+      const now = new Date()
+      const cand = new Date(src)
+      cand.setFullYear(now.getFullYear())
+      if (cand <= now) cand.setFullYear(now.getFullYear() + 1)
+      departureTime = cand
     }
 
-    async function fetchAllChunks() {
+    async function fetchAllLegs() {
       const fullPath: google.maps.LatLng[] = []
       let totalMeters = 0
 
-      for (const chunkStops of chunks) {
+      for (let k = 0; k < stops.length - 1; k++) {
         if (cancelled) return
-        const path = await fetchChunk(chunkStops, true)
-        for (const pt of path.pts) fullPath.push(pt)
-        totalMeters += path.meters
+        const from = stops[k]
+        const to   = stops[k + 1]
+        const saved = trip.routeLegs.find((l) => l.from_stop_id === from.id && l.to_stop_id === to.id)
+        const res = await routeWithRetry(service, {
+          origin:            { lat: from.lat, lng: from.lng },
+          destination:       { lat: to.lat, lng: to.lng },
+          waypoints:         (saved?.waypoints ?? []).map((wp) => ({
+            location: new google.maps.LatLng(wp.lat, wp.lng),
+            stopover: false,
+          })),
+          travelMode:        google.maps.TravelMode.DRIVING,
+          optimizeWaypoints: false,
+          ...(departureTime ? { drivingOptions: { departureTime } } : {}),
+        })
+        if (res) {
+          for (const pt of res.pts) fullPath.push(pt)
+          totalMeters += res.meters
+        } else {
+          console.warn('[usa-map] Ingen kjørerute mellom', `${from.city} → ${to.city}`)
+          fullPath.push(new google.maps.LatLng(from.lat, from.lng))
+          fullPath.push(new google.maps.LatLng(to.lat, to.lng))
+        }
       }
 
       if (cancelled || fullPath.length === 0) return
 
-      const shiftedPath = shiftPolyline(fullPath, offsetM)
       roadPolylineRef.current?.setMap(null)
       roadPolylineRef.current = new google.maps.Polyline({
-        path:          shiftedPath,
+        path:          shiftPolyline(fullPath, offsetM),
         strokeColor:   trip.color,
         strokeWeight:  5,
         strokeOpacity: 0.88,
@@ -386,43 +352,7 @@ function TripRoute({
       onDistanceReady(trip.id, Math.round(totalMeters / 1000))
     }
 
-    // Turer som passer i ett kall bruker samme direkte kall som før (uten kø/avbrudd)
-    if (buildWaypoints(stops).length <= 23) {
-      service.route(
-        {
-          origin:            { lat: stops[0].lat, lng: stops[0].lng },
-          destination:       { lat: stops[stops.length - 1].lat, lng: stops[stops.length - 1].lng },
-          waypoints:         buildWaypoints(stops),
-          travelMode:        google.maps.TravelMode.DRIVING,
-          optimizeWaypoints: false,
-        },
-        (result, status) => {
-          if (status !== 'OK' || !result) {
-            console.warn('[usa-map] Directions feilet:', status, trip.name, '– prøver etappevis')
-            if (!cancelled) fetchAllChunks().catch((e) => console.error('[usa-map] Rutefeil', e))
-            return
-          }
-          const rawPath: google.maps.LatLng[] = []
-          for (const leg of result.routes[0].legs) {
-            for (const step of leg.steps) for (const pt of step.path) rawPath.push(pt)
-          }
-          roadPolylineRef.current?.setMap(null)
-          roadPolylineRef.current = new google.maps.Polyline({
-            path:          shiftPolyline(rawPath, offsetM),
-            strokeColor:   trip.color,
-            strokeWeight:  5,
-            strokeOpacity: 0.88,
-            map,
-          })
-          directionsLoadedRef.current = true
-          polylineRef.current?.setMap(null)
-          const totalMeters = result.routes[0].legs.reduce((sum, leg) => sum + (leg.distance?.value ?? 0), 0)
-          onDistanceReady(trip.id, Math.round(totalMeters / 1000))
-        }
-      )
-    } else {
-      fetchAllChunks().catch((e) => console.error('[usa-map] Rutefeil', e))
-    }
+    fetchAllLegs().catch((e) => console.error('[usa-map] Rutefeil', e))
 
     return () => {
       cancelled = true
@@ -430,7 +360,7 @@ function TripRoute({
       roadPolylineRef.current = null
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [map, routesLib, trip.stops, trip.routeLegs, trip.color, offsetIndex, totalTrips])
+  }, [map, routesLib, trip.stops, trip.routeLegs, trip.color, trip.date_from, offsetIndex, totalTrips])
 
   // 3. Stop markers
   useEffect(() => {
@@ -1565,7 +1495,7 @@ export default function UsaMapPage() {
       // Fetch all non-archived trips
       const { data: allTrips, error: tripsErr } = await supabase
         .from('trips')
-        .select('id, name')
+        .select('id, name, date_from')
         .neq('status', 'archived')
         .order('created_at', { ascending: true })
 
@@ -1655,6 +1585,7 @@ export default function UsaMapPage() {
         result.push({
           id:        trip.id,
           name:      trip.name,
+          date_from: trip.date_from ?? null,
           stops:     tripStops,
           routeLegs: routeLegsByTrip.get(trip.id) ?? [],
           color:     ROUTE_COLORS[colorIdx % ROUTE_COLORS.length],
