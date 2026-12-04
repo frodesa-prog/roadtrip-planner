@@ -256,79 +256,103 @@ function TripRoute({
   useEffect(() => {
     if (!map || !routesLib || trip.stops.length < 2) return
 
-    // Beregn forskyvning i meter: symmetrisk rundt null for alle turer
     const offsetM = (offsetIndex - (totalTrips - 1) / 2) * LANE_SPACING
 
-    // Bygg waypoints-array med lagrede via-punkter (samme mønster som RoutePolyline.tsx):
-    // [via0..., stopp1(stopover), via1..., stopp2(stopover), ..., viaN...]
-    const allWaypoints: google.maps.DirectionsWaypoint[] = []
-    for (let i = 1; i < trip.stops.length - 1; i++) {
-      const fromId = trip.stops[i - 1].id
-      const toId   = trip.stops[i].id
-      const saved  = trip.routeLegs.find(
-        (l) => l.from_stop_id === fromId && l.to_stop_id === toId
-      )
-      if (saved?.waypoints?.length) {
-        for (const wp of saved.waypoints) {
-          allWaypoints.push({ location: new google.maps.LatLng(wp.lat, wp.lng), stopover: false })
-        }
-      }
-      allWaypoints.push({ location: new google.maps.LatLng(trip.stops[i].lat, trip.stops[i].lng), stopover: true })
+    // Split stops into chunks of max 10 to stay within the 25-waypoint API limit
+    const MAX_STOPS_PER_CHUNK = 10
+    const stops = trip.stops
+    const chunks: StopData[][] = []
+    let i = 0
+    while (i < stops.length - 1) {
+      const end = Math.min(i + MAX_STOPS_PER_CHUNK - 1, stops.length - 1)
+      chunks.push(stops.slice(i, end + 1))
+      i = end // next chunk starts where this one ended (shared boundary stop)
     }
-    // Via-punkter for siste etappe
-    if (trip.stops.length >= 2) {
-      const lastFromId = trip.stops[trip.stops.length - 2].id
-      const lastToId   = trip.stops[trip.stops.length - 1].id
-      const lastSaved  = trip.routeLegs.find(
-        (l) => l.from_stop_id === lastFromId && l.to_stop_id === lastToId
-      )
-      if (lastSaved?.waypoints?.length) {
-        for (const wp of lastSaved.waypoints) {
-          allWaypoints.push({ location: new google.maps.LatLng(wp.lat, wp.lng), stopover: false })
+
+    function buildWaypoints(chunkStops: StopData[]): google.maps.DirectionsWaypoint[] {
+      const wps: google.maps.DirectionsWaypoint[] = []
+      for (let j = 1; j < chunkStops.length - 1; j++) {
+        const saved = trip.routeLegs.find(
+          (l) => l.from_stop_id === chunkStops[j - 1].id && l.to_stop_id === chunkStops[j].id
+        )
+        if (saved?.waypoints?.length) {
+          for (const wp of saved.waypoints) {
+            wps.push({ location: new google.maps.LatLng(wp.lat, wp.lng), stopover: false })
+          }
+        }
+        wps.push({ location: new google.maps.LatLng(chunkStops[j].lat, chunkStops[j].lng), stopover: true })
+      }
+      // Via-points for last leg in chunk
+      if (chunkStops.length >= 2) {
+        const saved = trip.routeLegs.find(
+          (l) => l.from_stop_id === chunkStops[chunkStops.length - 2].id && l.to_stop_id === chunkStops[chunkStops.length - 1].id
+        )
+        if (saved?.waypoints?.length) {
+          for (const wp of saved.waypoints) {
+            wps.push({ location: new google.maps.LatLng(wp.lat, wp.lng), stopover: false })
+          }
         }
       }
+      return wps
     }
 
     const service = new routesLib.DirectionsService()
-    service.route(
-      {
-        origin:            { lat: trip.stops[0].lat, lng: trip.stops[0].lng },
-        destination:       { lat: trip.stops[trip.stops.length - 1].lat, lng: trip.stops[trip.stops.length - 1].lng },
-        waypoints:         allWaypoints,
-        travelMode:        google.maps.TravelMode.DRIVING,
-        optimizeWaypoints: false,
-      },
-      (result, status) => {
-        if (status === 'OK' && result) {
-          // Trekk ut detaljert sti fra alle etapper/steg
-          const rawPath: google.maps.LatLng[] = []
-          for (const leg of result.routes[0].legs) {
-            for (const step of leg.steps) {
-              rawPath.push(...step.path)
+    let cancelled = false
+
+    async function fetchAllChunks() {
+      const fullPath: google.maps.LatLng[] = []
+      let totalMeters = 0
+
+      for (const chunkStops of chunks) {
+        if (cancelled) return
+        const path = await new Promise<{ pts: google.maps.LatLng[]; meters: number }>((resolve) => {
+          service.route(
+            {
+              origin:            { lat: chunkStops[0].lat, lng: chunkStops[0].lng },
+              destination:       { lat: chunkStops[chunkStops.length - 1].lat, lng: chunkStops[chunkStops.length - 1].lng },
+              waypoints:         buildWaypoints(chunkStops),
+              travelMode:        google.maps.TravelMode.DRIVING,
+              optimizeWaypoints: false,
+            },
+            (result, status) => {
+              if (status === 'OK' && result) {
+                const pts: google.maps.LatLng[] = []
+                let m = 0
+                for (const leg of result.routes[0].legs) {
+                  for (const step of leg.steps) pts.push(...step.path)
+                  m += leg.distance?.value ?? 0
+                }
+                resolve({ pts, meters: m })
+              } else {
+                resolve({ pts: [], meters: 0 })
+              }
             }
-          }
-          // Forskyv stien vinkelrett og tegn som vanlig Polyline
-          const shiftedPath = shiftPolyline(rawPath, offsetM)
-          roadPolylineRef.current?.setMap(null)
-          roadPolylineRef.current = new google.maps.Polyline({
-            path:          shiftedPath,
-            strokeColor:   trip.color,
-            strokeWeight:  5,
-            strokeOpacity: 0.88,
-            map,
-          })
-          directionsLoadedRef.current = true
-          polylineRef.current?.setMap(null)
-          // Summer kjøreavstand
-          const totalMeters = result.routes[0].legs.reduce(
-            (sum, leg) => sum + (leg.distance?.value ?? 0), 0
           )
-          onDistanceReady(trip.id, Math.round(totalMeters / 1000))
-        }
+        })
+        fullPath.push(...path.pts)
+        totalMeters += path.meters
       }
-    )
+
+      if (cancelled || fullPath.length === 0) return
+
+      const shiftedPath = shiftPolyline(fullPath, offsetM)
+      roadPolylineRef.current?.setMap(null)
+      roadPolylineRef.current = new google.maps.Polyline({
+        path:          shiftedPath,
+        strokeColor:   trip.color,
+        strokeWeight:  5,
+        strokeOpacity: 0.88,
+        map,
+      })
+      directionsLoadedRef.current = true
+      polylineRef.current?.setMap(null)
+      onDistanceReady(trip.id, Math.round(totalMeters / 1000))
+    }
+
+    fetchAllChunks()
 
     return () => {
+      cancelled = true
       roadPolylineRef.current?.setMap(null)
       roadPolylineRef.current = null
     }
