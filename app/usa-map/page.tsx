@@ -224,6 +224,48 @@ function routeWithRetry(
   return next
 }
 
+// ── Polyline encode/decode (Google-format, 1e5) for cached routes ────────────
+
+function encodePath(pts: google.maps.LatLng[]): string {
+  let out = '', pLat = 0, pLng = 0
+  const enc = (v: number) => {
+    let n = v < 0 ? ~(v << 1) : v << 1
+    let r = ''
+    while (n >= 0x20) { r += String.fromCharCode((0x20 | (n & 0x1f)) + 63); n >>= 5 }
+    return r + String.fromCharCode(n + 63)
+  }
+  for (const p of pts) {
+    const lat = Math.round(p.lat() * 1e5), lng = Math.round(p.lng() * 1e5)
+    out += enc(lat - pLat) + enc(lng - pLng)
+    pLat = lat; pLng = lng
+  }
+  return out
+}
+
+function decodePath(str: string): google.maps.LatLng[] {
+  const pts: google.maps.LatLng[] = []
+  let i = 0, lat = 0, lng = 0
+  const next = () => {
+    let r = 0, shift = 0, b: number
+    do { b = str.charCodeAt(i++) - 63; r |= (b & 0x1f) << shift; shift += 5 } while (b >= 0x20)
+    return r & 1 ? ~(r >> 1) : r >> 1
+  }
+  while (i < str.length) {
+    lat += next(); lng += next()
+    pts.push(new google.maps.LatLng(lat / 1e5, lng / 1e5))
+  }
+  return pts
+}
+
+function routeSignature(trip: TripWithStops): string {
+  const stopsPart = trip.stops.map((s) => `${s.id}:${s.lat.toFixed(5)},${s.lng.toFixed(5)}`).join('|')
+  const legsPart = trip.stops.slice(0, -1).map((s, k) => {
+    const leg = trip.routeLegs.find((l) => l.from_stop_id === s.id && l.to_stop_id === trip.stops[k + 1].id)
+    return (leg?.waypoints ?? []).map((w) => `${w.lat.toFixed(5)},${w.lng.toFixed(5)}`).join(';')
+  }).join('|')
+  return `v1#${trip.date_from ?? ''}#${stopsPart}#${legsPart}`
+}
+
 // ── TripRoute: draws directions + markers for one trip ────────────────────────
 
 // Avstand mellom parallelle ruter i meter (synlig på delstatsnivå, knapt merkbar på USA-nivå)
@@ -307,9 +349,40 @@ function TripRoute({
       departureTime = cand
     }
 
+    function draw(fullPath: google.maps.LatLng[], totalMeters: number) {
+      roadPolylineRef.current?.setMap(null)
+      roadPolylineRef.current = new google.maps.Polyline({
+        path:          shiftPolyline(fullPath, offsetM),
+        strokeColor:   trip.color,
+        strokeWeight:  5,
+        strokeOpacity: 0.88,
+        map,
+      })
+      directionsLoadedRef.current = true
+      polylineRef.current?.setMap(null)
+      onDistanceReady(trip.id, Math.round(totalMeters / 1000))
+    }
+
     async function fetchAllLegs() {
+      const supabase = createClient()
+      const signature = routeSignature(trip)
+
+      // 1. Bruk lagret rute hvis stopp/via-punkter/dato er uendret
+      const { data: cached } = await supabase
+        .from('route_cache')
+        .select('signature, path, meters')
+        .eq('trip_id', trip.id)
+        .maybeSingle()
+      if (cancelled) return
+      if (cached && cached.signature === signature && cached.path) {
+        draw(decodePath(cached.path), cached.meters ?? 0)
+        return
+      }
+
+      // 2. Ellers beregn etappevis via Directions
       const fullPath: google.maps.LatLng[] = []
       let totalMeters = 0
+      let allOk = true
 
       for (let k = 0; k < stops.length - 1; k++) {
         if (cancelled) return
@@ -331,6 +404,7 @@ function TripRoute({
           for (const pt of res.pts) fullPath.push(pt)
           totalMeters += res.meters
         } else {
+          allOk = false
           console.warn('[usa-map] Ingen kjørerute mellom', `${from.city} → ${to.city}`)
           fullPath.push(new google.maps.LatLng(from.lat, from.lng))
           fullPath.push(new google.maps.LatLng(to.lat, to.lng))
@@ -338,18 +412,19 @@ function TripRoute({
       }
 
       if (cancelled || fullPath.length === 0) return
+      draw(fullPath, totalMeters)
 
-      roadPolylineRef.current?.setMap(null)
-      roadPolylineRef.current = new google.maps.Polyline({
-        path:          shiftPolyline(fullPath, offsetM),
-        strokeColor:   trip.color,
-        strokeWeight:  5,
-        strokeOpacity: 0.88,
-        map,
-      })
-      directionsLoadedRef.current = true
-      polylineRef.current?.setMap(null)
-      onDistanceReady(trip.id, Math.round(totalMeters / 1000))
+      // 3. Lagre kun fullstendige ruter (feilede etapper prøves på nytt neste gang)
+      if (allOk) {
+        const { error } = await supabase.from('route_cache').upsert({
+          trip_id: trip.id,
+          signature,
+          path: encodePath(fullPath),
+          meters: totalMeters,
+          updated_at: new Date().toISOString(),
+        })
+        if (error) console.warn('[usa-map] Kunne ikke lagre rutecache:', error.message)
+      }
     }
 
     fetchAllLegs().catch((e) => console.error('[usa-map] Rutefeil', e))
